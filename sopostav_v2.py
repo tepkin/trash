@@ -3041,9 +3041,157 @@ class ExcelComparatorApp(ctk.CTk):
 
 
 # ==========================================================
+# v2: CLI-РЕЖИМ (без GUI) — для серверов, CI и пакетной обработки
+# ==========================================================
+
+class _NoUi:
+    """Заглушки виджетов для CLI-режима (без построения GUI)."""
+
+    def configure(self, *a, **kw):
+        pass
+
+    def set(self, *a, **kw):
+        pass
+
+    def insert(self, *a, **kw):
+        pass
+
+    def see(self, *a, **kw):
+        pass
+
+    def delete(self, *a, **kw):
+        pass
+
+    def winfo_children(self):
+        return []
+
+
+class CliRunner(ExcelComparatorApp):
+    """
+    Наследует всю логику приложения (чтение, мастер ролей, сравнение,
+    листы «Свод» / детали / «Атрибуты»), но работает без окна:
+    пути и настройки задаются аргументами командной строки.
+    """
+
+    def __init__(self, file1, file2, output, fmt="excel",
+                 keys=None, attrs=None, tolerance=None, light=False):
+        # --- инициализация состояния как в ExcelComparatorApp, БЕЗ setup_ui ---
+        ctk.CTk.__init__(self) if hasattr(ctk.CTk, "__init__") else None
+
+        self.file1_path = ctk.StringVar()
+        self.file2_path = ctk.StringVar()
+        self.output_path = ctk.StringVar()
+        self.output_format = ctk.StringVar(value="excel")
+
+        self.ignore_case = ctk.BooleanVar(value=False)
+        self.ignore_whitespace = ctk.BooleanVar(value=True)
+        self.treat_empty_as_equal = ctk.BooleanVar(value=True)
+
+        self.attr_columns = ctk.StringVar(value=", ".join(ATTR_COLUMNS))
+        self.auto_wizard_on_load = ctk.BooleanVar(value=True)
+
+        self.column_configs = []
+        self.df1_columns = []
+        self.df2_columns = []
+        self.last_result_df = None
+        self.last_stats = None
+        try:
+            self.presets = self.load_presets()
+        except Exception:
+            self.presets = {}
+
+        # Заглушки вместо виджетов
+        self.tabview = _NoUi()
+        self.progress_bar = _NoUi()
+        self.start_button = _NoUi()
+        self.status_label = _NoUi()
+        self.log_text = _NoUi()
+        self.stats_labels = {k: _NoUi() for k in ("total", "matches", "mismatches", "missing")}
+        self.columns_container = _NoUi()
+
+        # Явные пути вместо диалогов
+        self.file1_path.set(file1)
+        self.file2_path.set(file2)
+        self.output_path.set(output)
+        # "excel_light" — лёгкий режим (без полного листа деталей)
+        self.output_format.set("excel_light" if light else fmt)
+
+        # Читаем структуру обоих файлов (как в GUI)
+        self.read_file_structure(file1)
+        self.read_file_structure(file2)
+
+        # Мастер ролей колонок (ключи/допуски/игнор по домену биллинга)
+        applied = apply_billing_wizard(self.column_configs)
+        for a in applied:
+            self.log(f"МАСТЕР: {a}")
+
+        # Переопределения из CLI
+        if keys:
+            wanted = {k.strip().upper() for k in keys.split(",") if k.strip()}
+            for cfg in self.column_configs:
+                cfg.is_key.set(cfg.name.upper() in wanted or cfg.name in wanted)
+            self.log("Ключи (CLI): " + ", ".join(sorted(wanted)))
+
+        if attrs:
+            self.attr_columns.set(attrs)
+
+        if tolerance is not None:
+            for cfg in self.column_configs:
+                if cfg.name.upper() in [c.strip().upper() for c in ATTR_COLUMNS]:
+                    cfg.number_tolerance.set(str(tolerance))
+            self.log(f"Допуск атрибутов (CLI): ±{tolerance:g}")
+
+    def run(self):
+        self.compare_files()
+        return self.last_stats
+
+
+def run_cli(argv=None):
+    import argparse
+
+    p = argparse.ArgumentParser(
+        prog="sopostav_v2",
+        description="Billing Reconciliation Intelligence v2.0 — сверка начислений "
+                    "(старая/новая биллинговая система). XLSX и CSV (разделитель | авто).",
+    )
+    p.add_argument("--legacy", required=True, help="Файл старой (легаси) системы: xlsx/csv")
+    p.add_argument("--target", required=True, help="Файл новой (целевой) системы: xlsx/csv")
+    p.add_argument("--out", default="результат_сверки_v2.xlsx", help="Путь отчёта (xlsx или csv)")
+    p.add_argument("--format", choices=["excel", "csv"], default=None,
+                   help="Формат вывода (по умолчанию — по расширению --out)")
+    p.add_argument("--keys", default=None,
+                   help="Явные ключи через запятую (по умолчанию PERIOD,HOUSE_ID,KP,SERV_ID)")
+    p.add_argument("--attrs", default=None,
+                   help="Атрибуты листа «Атрибуты» (по умолчанию NACH_ALL_SUM,PREF_SUM,CALC_SUM,SUBS_SUM,NACH_SUM)")
+    p.add_argument("--tolerance", type=float, default=None,
+                   help="Допуск по атрибутам (по умолчанию 0.05)")
+    p.add_argument("--light", action="store_true",
+                   help="Не писать полный лист деталей (быстрее на больших объёмах)")
+    args = p.parse_args(argv)
+
+    fmt = args.format or ("csv" if args.out.lower().endswith(".csv") else "excel")
+
+    app = CliRunner(args.legacy, args.target, args.out, fmt=fmt,
+                    keys=args.keys, attrs=args.attrs,
+                    tolerance=args.tolerance, light=args.light)
+    stats = app.run()
+    print(f"\nГОТОВО: {args.out}")
+    print(f"Всего: {stats['total']:,} | Сошлось: {stats['matches']:,} | "
+          f"Расхождения: {stats['mismatches']:,} | Только в одном: {stats['missing']:,}")
+    verdict = stats.get("verdict")
+    if verdict:
+        print(f"ВЕРДИКТ: {verdict[0]} — {verdict[1]}")
+    return 0
+
+
+# ==========================================================
 # ЗАПУСК
 # ==========================================================
 
 if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) > 1:
+        sys.exit(run_cli())
     app = ExcelComparatorApp()
     app.mainloop()
